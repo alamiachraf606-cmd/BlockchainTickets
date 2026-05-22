@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Event Tickets</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 980px; margin: 2rem auto; padding: 0 1rem; }
+    h1 { margin-bottom: 0; }
+    p#eventInfo { color: #666; margin-top: 0.3rem; }
+    button { padding: 0.45rem 0.9rem; cursor: pointer; font-size: 0.92rem; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    code { background: #f3f3f3; padding: 0 4px; border-radius: 3px; }
+    .summary { display: flex; gap: 1.5rem; flex-wrap: wrap; margin: 0.8rem 0 1.2rem; color: #444; }
+
+    .ticket-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; margin: 12px 0 24px; }
+    .ticket { border: 1px solid #ddd; border-radius: 10px; padding: 14px; background: #fafafa; display: flex; flex-direction: column; gap: 8px; }
+    .ticket.is-available { border-color: #22d3ee; background: #ecfeff; }
+    .ticket.is-listed { border-color: #f59e0b; background: #fff7ed; }
+    .ticket.is-yours { box-shadow: inset 4px 0 0 #8b5cf6; }
+    .ticket-head { display: flex; justify-content: space-between; align-items: center; }
+    .ticket-num { font-weight: 700; font-size: 1.05em; }
+    .badge { font-size: 0.7em; padding: 2px 8px; border-radius: 12px; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 600; color: white; }
+    .badge-available { background: #06b6d4; }
+    .badge-listed { background: #f59e0b; }
+    .badge-unlisted { background: #9ca3af; }
+    .badge-yours { background: #8b5cf6; }
+    .ticket-owner { font-family: ui-monospace, monospace; font-size: 0.85em; color: #555; }
+    .ticket-price { font-size: 1.05em; font-weight: 600; }
+    .ticket button { width: 100%; }
+
+    #log { background: #0a0a0a; color: #b6f5b0; padding: 0.8rem; border-radius: 6px;
+           font-family: ui-monospace, monospace; font-size: 0.85rem; white-space: pre-wrap;
+           max-height: 220px; overflow: auto; margin-top: 1rem; }
+    #log:empty { display: none; }
+    .empty-grid { grid-column: 1 / -1; color: #888; font-size: 0.92em; padding: 1.5rem;
+                  border: 1px dashed #ccc; border-radius: 10px; text-align: center; }
+  </style>
+</head>
+<body>
+  <h1 id="eventName">Event Tickets</h1>
+  <p id="eventInfo">Connect your wallet to load the event details.</p>
+
+  <div>
+    <button id="connect">Connect MetaMask</button>
+    <span id="account">not connected</span>
+  </div>
+
+  <div class="summary">
+    <span>Tickets left: <code id="ticketsLeft">-</code> / <code id="maxSupply">-</code></span>
+    <span>Primary price: <code id="primaryPrice">-</code> ETH</span>
+  </div>
+
+  <div id="ticketGrid" class="ticket-grid">
+    <div class="empty-grid">Tickets will appear here after you connect.</div>
+  </div>
+
+  <pre id="log"></pre>
+
+  <script type="module">
+    import { BrowserProvider, Contract, formatEther, parseEther }
+      from "https://cdn.jsdelivr.net/npm/ethers@6/+esm";
+
+    // Replace this with your deployed Sepolia contract address.
+    const CONTRACT_ADDRESS = "0x5c7eb96C6ECc6c451903C63587a444aAbA6170a6";
+    const ABI = [
+      "function eventName() view returns (string)",
+      "function eventInfo() view returns (string)",
+      "function maxSupply() view returns (uint256)",
+      "function primaryPrice() view returns (uint256)",
+      "function ticketsSold() view returns (uint256)",
+      "function ticketsLeft() view returns (uint256)",
+      "function ownerOf(uint256) view returns (address)",
+      "function listingPrice(uint256) view returns (uint256)",
+      "function buyTicket() payable",
+      "function listForSale(uint256,uint256)",
+      "function cancelListing(uint256)",
+      "function buyListing(uint256) payable",
+      "event TicketBought(uint256 indexed id, address indexed buyer, uint256 price)",
+      "event TicketListed(uint256 indexed id, address indexed seller, uint256 price)",
+      "event ListingCancelled(uint256 indexed id, address indexed seller)",
+      "event TicketResold(uint256 indexed id, address indexed from, address indexed to, uint256 price)"
+    ];
+
+    const log = (...a) => { document.getElementById("log").textContent += a.join(" ") + "\n"; };
+    const short = (a) => a ? (a.slice(0, 6) + "..." + a.slice(-4)) : "-";
+    const btn = (label, onClick, disabled = false) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      if (disabled) b.disabled = true;
+      else if (onClick) b.addEventListener("click", onClick);
+      return b;
+    };
+
+    let provider, signer, account, readonly, writable;
+
+    document.getElementById("connect").addEventListener("click", async () => {
+      if (!window.ethereum) { alert("Install MetaMask"); return; }
+      if (!/^0x[0-9a-fA-F]{40}$/.test(CONTRACT_ADDRESS)) {
+        alert("Edit index.html: replace CONTRACT_ADDRESS with your deployed Sepolia address.");
+        return;
+      }
+      try {
+        provider = new BrowserProvider(window.ethereum);
+        await provider.send("eth_requestAccounts", []);
+        signer = await provider.getSigner();
+        account = await signer.getAddress();
+        document.getElementById("account").textContent = account;
+
+        readonly = new Contract(CONTRACT_ADDRESS, ABI, provider);
+        writable = new Contract(CONTRACT_ADDRESS, ABI, signer);
+
+        await refresh();
+        subscribe();
+        log("connected as", account);
+      } catch (e) {
+        log("connect error:", e.shortMessage || e.message);
+      }
+    });
+
+    async function refresh() {
+      const [name, info, sold, max, priceWei] = await Promise.all([
+        readonly.eventName(),
+        readonly.eventInfo(),
+        readonly.ticketsSold(),
+        readonly.maxSupply(),
+        readonly.primaryPrice()
+      ]);
+      document.getElementById("eventName").textContent = name;
+      document.getElementById("eventInfo").textContent = info;
+      document.getElementById("ticketsLeft").textContent = (max - sold).toString();
+      document.getElementById("maxSupply").textContent = max.toString();
+      document.getElementById("primaryPrice").textContent = formatEther(priceWei);
+
+      const soldN = Number(sold);
+      const maxN = Number(max);
+      const me = (account || "").toLowerCase();
+
+      const mintedIds = Array.from({ length: soldN }, (_, i) => i + 1);
+      const [owners, prices] = await Promise.all([
+        Promise.all(mintedIds.map(id => readonly.ownerOf(id))),
+        Promise.all(mintedIds.map(id => readonly.listingPrice(id)))
+      ]);
+
+      const grid = document.getElementById("ticketGrid");
+      grid.innerHTML = "";
+      for (let i = 0; i < soldN; i++) {
+        grid.appendChild(mintedCard(mintedIds[i], owners[i], prices[i], me));
+      }
+      for (let id = soldN + 1; id <= maxN; id++) {
+        grid.appendChild(availableCard(id, priceWei));
+      }
+    }
+
+    function mintedCard(id, owner, listingP, me) {
+      const isYours = owner.toLowerCase() === me;
+      const isListed = listingP !== 0n;
+
+      const card = document.createElement("div");
+      card.className = "ticket" + (isListed ? " is-listed" : "") + (isYours ? " is-yours" : "");
+
+      const status = isYours ? (isListed ? "Listed (you)" : "Yours")
+                             : (isListed ? "On sale" : "Not for sale");
+      const badgeClass = isYours ? "badge-yours" : (isListed ? "badge-listed" : "badge-unlisted");
+      const ownerLine = short(owner) + (isYours ? " (you)" : "");
+      const priceLine = isListed ? (formatEther(listingP) + " ETH") : "-";
+
+      card.innerHTML =
+        '<div class="ticket-head">' +
+          '<span class="ticket-num">#' + id + '</span>' +
+          '<span class="badge ' + badgeClass + '">' + status + '</span>' +
+        '</div>' +
+        '<div class="ticket-owner">Owner: ' + ownerLine + '</div>' +
+        '<div class="ticket-price">' + priceLine + '</div>';
+
+      if (isYours) {
+        card.appendChild(btn(isListed ? "Cancel listing" : "List for sale", () => isListed ? onCancel(id) : onList(id)));
+      } else if (isListed) {
+        card.appendChild(btn("Buy from owner", () => onBuyListing(id, listingP)));
+      } else {
+        card.appendChild(btn("Not for sale", null, true));
+      }
+      return card;
+    }
+
+    function availableCard(id, priceWei) {
+      const card = document.createElement("div");
+      card.className = "ticket is-available";
+      card.innerHTML =
+        '<div class="ticket-head">' +
+          '<span class="ticket-num">#' + id + '</span>' +
+          '<span class="badge badge-available">Available</span>' +
+        '</div>' +
+        '<div class="ticket-owner">From organiser</div>' +
+        '<div class="ticket-price">' + formatEther(priceWei) + ' ETH</div>';
+      card.appendChild(btn("Buy", () => onBuyPrimary(priceWei)));
+      return card;
+    }
+
+    async function onBuyPrimary(priceWei) {
+      try {
+        const tx = await writable.buyTicket({ value: priceWei });
+        log("buy tx:", tx.hash);
+        await tx.wait();
+        await refresh();
+      } catch (e) {
+        log("error:", e.shortMessage || e.message);
+      }
+    }
+
+    async function onList(id) {
+      try {
+        const ethAmount = prompt("Sell ticket #" + id + " for how many ETH? (e.g. 0.05)");
+        if (!ethAmount) return;
+        const tx = await writable.listForSale(id, parseEther(ethAmount));
+        log("list tx:", tx.hash);
+        await tx.wait();
+        await refresh();
+      } catch (e) {
+        log("error:", e.shortMessage || e.message);
+      }
+    }
+
+    async function onCancel(id) {
+      try {
+        const tx = await writable.cancelListing(id);
+        log("cancel tx:", tx.hash);
+        await tx.wait();
+        await refresh();
+      } catch (e) {
+        log("error:", e.shortMessage || e.message);
+      }
+    }
+
+    async function onBuyListing(id, priceWei) {
+      try {
+        const tx = await writable.buyListing(id, { value: priceWei });
+        log("buy-listing tx:", tx.hash);
+        await tx.wait();
+        await refresh();
+      } catch (e) {
+        log("error:", e.shortMessage || e.message);
+      }
+    }
+
+    function subscribe() {
+      readonly.on("TicketBought", (id) => { log("TicketBought #" + id); refresh(); });
+      readonly.on("TicketListed", (id, seller, price) => { log("TicketListed #" + id + " @ " + formatEther(price) + " ETH"); refresh(); });
+      readonly.on("ListingCancelled", (id) => { log("ListingCancelled #" + id); refresh(); });
+      readonly.on("TicketResold", (id, from, to) => { log("TicketResold #" + id + " " + short(from) + " -> " + short(to)); refresh(); });
+    }
+  </script>
+</body>
+</html>
